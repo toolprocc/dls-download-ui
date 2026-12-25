@@ -51,7 +51,7 @@ if (process.env.HTTPS_PROXY || process.env.https_proxy) {
     console.log('[dls-ui] 已启用环境代理（本地地址直连）')
   } catch (e) { console.log('[dls-ui] 代理启用失败，直连模式：', e.message) }
 }
-const engine = new Engine({ root: PARTS_ROOT, concurrency: 16, dispatcher, log: (l, m) => console.log('[engine]', l, m) })
+const engine = new Engine({ root: PARTS_ROOT, concurrency: 16, segmentAttempts: 12, maxReconnects: 100, dispatcher, log: (l, m) => console.log('[engine]', l, m) })
 
 
 // 链接校验与自动补全（与界面同一套口径）：缺协议的域名补 https://，
@@ -108,6 +108,39 @@ function headerStrategies(url) {
   } catch { return [BROWSER_HEADERS] }
 }
 const is403 = e => /\b403\b/.test(`${e?.code || ''} ${e?.message || e}`)
+// Content-Disposition 文件名智能解码：百度等源站常把 GBK 字节塞进 filename=，
+// fetch 按 latin1 读出就是乱码。先还原原始字节，再依次试 UTF-8（严格）/ GBK，
+// 选替换字符最少、且不含典型乱码特征的结果。filename*=CHARSET'' 按声明字符集解。
+function decodeNameBytes(str, charset) {
+  let bytes
+  try { bytes = Buffer.from(str, 'latin1') } catch { return str }
+  const tries = charset ? [charset] : ['utf-8', 'gbk']
+  let best = null, bestScore = Infinity
+  for (const cs of tries) {
+    try {
+      const out = new TextDecoder(cs, { fatal: cs === 'utf-8' && !charset }).decode(bytes)
+      const score = (out.match(/\uFFFD/g) || []).length * 10 + (out.match(/[Ãâæåçèé]/g) || []).length
+      if (score < bestScore) { best = out; bestScore = score }
+      if (score === 0) break
+    } catch { /* 该字符集解不出，试下一个 */ }
+  }
+  return best ?? str
+}
+function parseDispositionName(cd) {
+  let m = cd.match(/filename\*=([^';]+)'[^']*'([^;]+)/i)
+  if (m) {
+    let v = m[2].trim().replace(/^"|"$/g, '')
+    try { v = decodeURIComponent(v) } catch {}
+    return decodeNameBytes(v, m[1].trim().toLowerCase())
+  }
+  m = cd.match(/filename="?([^";]+)"?/i)
+  if (!m) return null
+  let v = m[1].trim()
+  if (/%[0-9a-f]{2}/i.test(v)) { try { v = decodeURIComponent(v) } catch {} ; return v }
+  return decodeNameBytes(v)
+}
+const looksMojibake = n => /[Ãâ]|\uFFFD/.test(n || '')
+
 // 百度网盘直链路径是哈希、没文件名，真名在 Content-Disposition 里，探一次还原
 async function nameFromDisposition(url, strategies) {
   for (const headers of strategies) {
@@ -116,69 +149,98 @@ async function nameFromDisposition(url, strategies) {
       const cd = r.headers.get('content-disposition') || ''
       r.body?.cancel().catch(() => {})
       if (r.status === 403) continue // 换下一套 UA 策略再探
-      let m = cd.match(/filename\*=UTF-8''([^;]+)/i) || cd.match(/filename="?([^";]+)"?/i)
-      if (!m) return null
-      let n = decodeURIComponent(m[1].trim()).replace(/[\\/:*?"<>|]/g, '_')
+      const parsed = parseDispositionName(cd)
+      if (!parsed) return null
+      const n = parsed.replace(/[\\/:*?"<>|]/g, '_').trim()
       return n || null
     } catch { /* 探名失败不拦下载，继续下一套策略 */ }
   }
   return null
 }
 
+const isNetworkErr = e => /segment-exhausted|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|UND_ERR|fetch failed|socket|terminated|aborted|stall|collapsed|degraded|no-body/i
+  .test(`${e?.code || ''} ${e?.message || e}`)
+const sleepAbortable = (ms, signal) => new Promise(resolve => {
+  const t = setTimeout(done, ms)
+  function done() { clearTimeout(t); signal?.removeEventListener('abort', done); resolve() }
+  if (signal?.aborted) return done()
+  signal?.addEventListener('abort', done, { once: true })
+})
+
 async function runTask(task) {
   const ctl = new AbortController()
   controllers.set(task.id, ctl)
   task.status = 'probing'; task.error = null; save()
   const strategies = headerStrategies(task.url)
-  if (!path.extname(task.name)) {
+  if (!path.extname(task.name) || looksMojibake(task.name)) {
     const real = await nameFromDisposition(task.url, strategies)
-    if (real) { task.name = uniqueName(settings.dir, real, task.id); save() }
+    if (real && real !== task.name) { task.name = uniqueName(settings.dir, real, task.id); save() }
   }
   const dest = path.join(settings.dir, task.name)
   let attempts = 0
   try {
     let r, lastErr
-    for (const headers of strategies) {
-      attempts++
-      try {
-        r = await engine.run({
-      jobKey: task.id, urls: [task.url], destPath: dest,
-      headers,
-      segmentCount: task.segCount, signal: ctl.signal,
-      onProgress: p => {
-        task.done = p.done; if (p.total > 0) task.total = p.total
-        task.segments = p.segments || []
-        if (task.status === 'probing') task.status = 'downloading'
-        const now = Date.now(), s = speedTrack.get(task.id)
-        if (s && now > s.t) {
-          const inst = Math.max(0, (p.done - s.done) / ((now - s.t) / 1000))
-          s.speed = s.speed ? s.speed * 0.6 + inst * 0.4 : inst
-          s.t = now; s.done = p.done
-        } else speedTrack.set(task.id, { t: now, done: p.done, speed: 0 })
-      },
-      onEvent: e => { if (e.type === 'probed' && e.total > 0) task.total = e.total },
-        })
-        lastErr = null; break
-      } catch (e) {
-        lastErr = e
-        // 403 多半是 UA/Referer 策略不对：换下一套自动重试一轮；暂停/取消不重试
-        if (ctl.signal.aborted || !is403(e) || attempts >= strategies.length) break
-        task.status = 'probing'; task.error = null; save()
-        console.log(`[dls-ui] 403，换 UA 策略重试（第 ${attempts + 1}/${strategies.length} 套）`)
+    // 连接被源站重置（百度大文件常见）不判死：整轮退避后按原分段布局续传，
+    // 并发逐轮折半 8→4→2→1（段数不变，已下 part 全部保留，只补缺口）。
+    const MAX_ROUNDS = 8
+    let concurrencyCap = task.segCount
+    for (let round = 1; round <= MAX_ROUNDS; round++) {
+      lastErr = null
+      for (const headers of strategies) {
+        attempts++
+        try {
+          r = await engine.run({
+            jobKey: task.id, urls: [task.url], destPath: dest,
+            headers,
+            segmentCount: task.segCount, maxConcurrency: concurrencyCap, signal: ctl.signal,
+            onProgress: p => {
+              task.done = p.done; if (p.total > 0) task.total = p.total
+              task.segments = p.segments || []
+              if (task.status === 'probing') task.status = 'downloading'
+              const now = Date.now(), s = speedTrack.get(task.id)
+              if (s && now > s.t) {
+                const inst = Math.max(0, (p.done - s.done) / ((now - s.t) / 1000))
+                s.speed = s.speed ? s.speed * 0.6 + inst * 0.4 : inst
+                s.t = now; s.done = p.done
+              } else speedTrack.set(task.id, { t: now, done: p.done, speed: 0 })
+            },
+            onEvent: e => { if (e.type === 'probed' && e.total > 0) task.total = e.total },
+          })
+          lastErr = null; break
+        } catch (e) {
+          lastErr = e
+          // 403 多半是 UA/Referer 策略不对：换下一套自动重试一轮；暂停/取消不重试
+          if (ctl.signal.aborted || !is403(e)) break
+          task.status = 'probing'; task.error = null; save()
+          console.log(`[dls-ui] 403，换 UA 策略重试`)
+        }
       }
+      if (!lastErr || ctl.signal.aborted) break
+      if (!isNetworkErr(lastErr) || round >= MAX_ROUNDS) break
+      const backoff = Math.min(2000 * 2 ** (round - 1), 30000)
+      concurrencyCap = Math.max(1, Math.ceil(concurrencyCap / 2))
+      task.status = 'downloading'
+      task.error = `连接被源站重置，${Math.round(backoff / 1000)} 秒后自动续传（并发降到 ${concurrencyCap}，第 ${round}/${MAX_ROUNDS} 轮）…`
+      save()
+      console.log(`[dls-ui] 网络错误自动续传：第 ${round} 轮失败（${lastErr.code || ''} ${lastErr.message}），退避 ${backoff}ms，并发上限 ${concurrencyCap}`)
+      await sleepAbortable(backoff, ctl.signal)
+      if (ctl.signal.aborted) break
+      task.error = null; save()
     }
     if (lastErr) throw lastErr
     task.done = r.bytes; task.total = r.total > 0 ? r.total : r.bytes
     task.resumed = !!r.resumed
-    task.status = 'done'; task.finishedAt = Date.now()
+    task.status = 'done'; task.error = null; task.finishedAt = Date.now()
   } catch (e) {
     if (ctl.signal.aborted) {
       if (task.status !== 'cancelled') task.status = 'paused'
+      task.error = null
     } else {
       task.status = 'error'
       const raw = `${e.code ? e.code + ': ' : ''}${e.message}`
-      task.error = /\b403\b/.test(raw) ? `源站拒绝下载（403）：已自动换 ${attempts} 套 UA/Referer 策略重试仍被拒，链接可能已过期、需登录态，或源站限制了下载方式，请重新获取直链后再试。原始错误：` + raw
-        : /\b404\b/.test(raw) ? '源站找不到文件（404）：链接可能已失效，请重新获取直链。原始错误：' + raw
+      task.error = /403/.test(raw) ? `源站拒绝下载（403）：已自动换 UA/Referer 策略重试仍被拒，链接可能已过期、需登录态，或源站限制了下载方式，请重新获取直链后再试。原始错误：` + raw
+        : /404/.test(raw) ? '源站找不到文件（404）：链接可能已失效，请重新获取直链。原始错误：' + raw
+        : isNetworkErr(e) ? '连接多次被源站重置，自动续传多轮仍失败，进度已保存，点「继续下载」可接着下。原始错误：' + raw
         : raw
     }
   } finally {

@@ -76,8 +76,8 @@ MIT，见 [LICENSE](LICENSE)。
 ## 本地版（双击即用）
 
 不想装 Node、不想敲命令，用本地绿色包：解压后 Windows 双击
-「双击启动-DLS下载器.bat」自动打开界面（内嵌 Node 运行时，约 32MB）；
-macOS 双击「启动-mac.command」、Linux 运行「启动-linux.sh」（需 Node.js 18+）。
+START-Windows.bat自动打开界面（内嵌 Node 运行时，约 32MB）；
+macOS 双击 start-mac.command、Linux 运行 start-linux.sh（需 Node.js 18+）。
 下载默认存到系统「下载」文件夹，关闭浏览器窗口后程序自动退出，进度可续传。
 
 ## v1.0.3 更新
@@ -90,3 +90,10 @@ macOS 双击「启动-mac.command」、Linux 运行「启动-linux.sh」（需 N
 
 - 百度网盘 pcs 直链（`*.pcs.baidu.com`）自动用网盘客户端 User-Agent + `Referer: https://pan.baidu.com/` 请求（浏览器 UA 会被回 403）；403 时自动依次换 UA/Referer 策略重试（客户端 UA → 浏览器 UA+Referer → P2SP 客户端 UA），都失败才报错并说明已重试套数。
 - 其他源站 403 时也会自动带同源 Referer 重试一轮。
+
+## v1.0.5 更新
+
+- 大文件下载中途被源站重置连接（ECONNRESET）不再整任务失败：分段重试次数提高、指数退避，连接重置走重连续传；整轮失败自动退避后按原分段布局续传，并发逐轮折半（8→4→2→1），已下进度不丢。
+- 文件名中文乱码修复：Content-Disposition 按 UTF-8/GBK 智能解码（百度等源站常塞 GBK 字节），旧任务乱码名续传时自动还原真名。
+- 本地包内文件名全 ASCII（DLS-Downloader/START-Windows.bat 等），Windows 资源管理器解压不再乱码。
+- 说明：本地绿色包内嵌的 DLS 引擎带一处抗重置补丁（重连退避+并发上限），界面源码本身仍只调用引擎接口。
