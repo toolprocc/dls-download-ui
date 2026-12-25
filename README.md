@@ -85,3 +85,8 @@ macOS 双击「启动-mac.command」、Linux 运行「启动-linux.sh」（需 N
 - 修复百度网盘等长直链点击下载无反应：改用浏览器 User-Agent 请求源站（部分源站拒非浏览器 UA 回 403），文件名从 Content-Disposition 还原真名。
 - 链接校验失败、接口报错直接显示在弹窗里，不再点了没反应；缺协议的域名自动补全，只剩参数后半段的明确提示粘贴完整链接。
 - 开始下载按钮有「正在添加…」反馈，添加成功有提示。
+
+## v1.0.4 更新
+
+- 百度网盘 pcs 直链（`*.pcs.baidu.com`）自动用网盘客户端 User-Agent + `Referer: https://pan.baidu.com/` 请求（浏览器 UA 会被回 403）；403 时自动依次换 UA/Referer 策略重试（客户端 UA → 浏览器 UA+Referer → P2SP 客户端 UA），都失败才报错并说明已重试套数。
+- 其他源站 403 时也会自动带同源 Referer 重试一轮。

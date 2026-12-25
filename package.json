@@ -1,9 +1,13 @@
 {
   "name": "dls-download-ui",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "private": true,
   "type": "module",
   "description": "DLS下载引擎的面向用户操作界面，PC与移动双端",
-  "engines": { "node": ">=20.18.1" },
-  "dependencies": { "undici": "7.16.0" }
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "dependencies": {
+    "undici": "7.16.0"
+  }
 }

@@ -95,33 +95,55 @@ function uniqueName(dir, name, selfId) {
 
 
 const BROWSER_HEADERS = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', accept: '*/*' }
-// 百度网盘直链路径是哈希、没文件名，真名在 Content-Disposition 里，探一次还原
-async function nameFromDisposition(url) {
+// 百度 pcs 直链校验的往往不是浏览器 UA，而是网盘客户端 UA + pan.baidu.com Referer，
+// 浏览器 UA 反而回 403（v1.0.3 实测）。pcs 域名直接用客户端 UA 打头，403 再依次换策略重试。
+const NETDISK_HEADERS = { 'user-agent': 'netdisk;7.0.3.2;PC;PC-Windows;10.0.19041;WindowsBaiduNetdisk', referer: 'https://pan.baidu.com/', accept: '*/*' }
+const NETDISK_P2SP_HEADERS = { 'user-agent': 'netdisk;P2SP;2.2.60.26;netdisk;10.0.9200;PC;PC-Windows;10.0.9200;WindowsBaiduNetdisk', referer: 'https://pan.baidu.com/', accept: '*/*' }
+function headerStrategies(url) {
   try {
-    const r = await fetch(url, { method: 'GET', headers: { ...BROWSER_HEADERS, range: 'bytes=0-0' }, redirect: 'follow' })
-    const cd = r.headers.get('content-disposition') || ''
-    r.body?.cancel().catch(() => {})
-    let m = cd.match(/filename\*=UTF-8''([^;]+)/i) || cd.match(/filename="?([^";]+)"?/i)
-    if (!m) return null
-    let n = decodeURIComponent(m[1].trim()).replace(/[\\/:*?"<>|]/g, '_')
-    return n || null
-  } catch { return null }
+    const u = new URL(url), host = u.hostname.toLowerCase()
+    if (host === 'pcs.baidu.com' || host.endsWith('.pcs.baidu.com'))
+      return [NETDISK_HEADERS, { ...BROWSER_HEADERS, referer: 'https://pan.baidu.com/' }, NETDISK_P2SP_HEADERS]
+    return [BROWSER_HEADERS, { ...BROWSER_HEADERS, referer: u.origin + '/' }]
+  } catch { return [BROWSER_HEADERS] }
+}
+const is403 = e => /\b403\b/.test(`${e?.code || ''} ${e?.message || e}`)
+// 百度网盘直链路径是哈希、没文件名，真名在 Content-Disposition 里，探一次还原
+async function nameFromDisposition(url, strategies) {
+  for (const headers of strategies) {
+    try {
+      const r = await fetch(url, { method: 'GET', headers: { ...headers, range: 'bytes=0-0' }, redirect: 'follow' })
+      const cd = r.headers.get('content-disposition') || ''
+      r.body?.cancel().catch(() => {})
+      if (r.status === 403) continue // 换下一套 UA 策略再探
+      let m = cd.match(/filename\*=UTF-8''([^;]+)/i) || cd.match(/filename="?([^";]+)"?/i)
+      if (!m) return null
+      let n = decodeURIComponent(m[1].trim()).replace(/[\\/:*?"<>|]/g, '_')
+      return n || null
+    } catch { /* 探名失败不拦下载，继续下一套策略 */ }
+  }
+  return null
 }
 
 async function runTask(task) {
   const ctl = new AbortController()
   controllers.set(task.id, ctl)
   task.status = 'probing'; task.error = null; save()
+  const strategies = headerStrategies(task.url)
   if (!path.extname(task.name)) {
-    const real = await nameFromDisposition(task.url)
+    const real = await nameFromDisposition(task.url, strategies)
     if (real) { task.name = uniqueName(settings.dir, real, task.id); save() }
   }
   const dest = path.join(settings.dir, task.name)
+  let attempts = 0
   try {
-    const r = await engine.run({
+    let r, lastErr
+    for (const headers of strategies) {
+      attempts++
+      try {
+        r = await engine.run({
       jobKey: task.id, urls: [task.url], destPath: dest,
-      // 百度网盘等源站会拒非浏览器 UA（回 403），面向用户的下载器用浏览器 UA
-      headers: BROWSER_HEADERS,
+      headers,
       segmentCount: task.segCount, signal: ctl.signal,
       onProgress: p => {
         task.done = p.done; if (p.total > 0) task.total = p.total
@@ -135,7 +157,17 @@ async function runTask(task) {
         } else speedTrack.set(task.id, { t: now, done: p.done, speed: 0 })
       },
       onEvent: e => { if (e.type === 'probed' && e.total > 0) task.total = e.total },
-    })
+        })
+        lastErr = null; break
+      } catch (e) {
+        lastErr = e
+        // 403 多半是 UA/Referer 策略不对：换下一套自动重试一轮；暂停/取消不重试
+        if (ctl.signal.aborted || !is403(e) || attempts >= strategies.length) break
+        task.status = 'probing'; task.error = null; save()
+        console.log(`[dls-ui] 403，换 UA 策略重试（第 ${attempts + 1}/${strategies.length} 套）`)
+      }
+    }
+    if (lastErr) throw lastErr
     task.done = r.bytes; task.total = r.total > 0 ? r.total : r.bytes
     task.resumed = !!r.resumed
     task.status = 'done'; task.finishedAt = Date.now()
@@ -145,7 +177,7 @@ async function runTask(task) {
     } else {
       task.status = 'error'
       const raw = `${e.code ? e.code + ': ' : ''}${e.message}`
-      task.error = /\b403\b/.test(raw) ? '源站拒绝下载（403）：链接可能已过期，或源站限制了下载方式，请重新获取直链后再试。原始错误：' + raw
+      task.error = /\b403\b/.test(raw) ? `源站拒绝下载（403）：已自动换 ${attempts} 套 UA/Referer 策略重试仍被拒，链接可能已过期、需登录态，或源站限制了下载方式，请重新获取直链后再试。原始错误：` + raw
         : /\b404\b/.test(raw) ? '源站找不到文件（404）：链接可能已失效，请重新获取直链。原始错误：' + raw
         : raw
     }
