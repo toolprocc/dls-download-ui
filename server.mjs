@@ -53,6 +53,31 @@ if (process.env.HTTPS_PROXY || process.env.https_proxy) {
 }
 const engine = new Engine({ root: PARTS_ROOT, concurrency: 16, dispatcher, log: (l, m) => console.log('[engine]', l, m) })
 
+
+// 链接校验与自动补全（与界面同一套口径）：缺协议的域名补 https://，
+// 只剩参数后半段的返回明确错误，绝不静默吞掉
+function normalizeUrl(raw) {
+  let s = String(raw || '').trim().replace(/^["'“”‘’<]+|["'“”‘’>]+$/g, '')
+  if (!s) return { error: '链接是空的，请粘贴完整下载链接' }
+  if (/^https?:\/{3,}/i.test(s)) return { error: '链接缺域名，请粘贴完整链接（例如 https://example.com/file.zip）' }
+  const found = s.match(/https?:\/\/[^\s"'<>]+/i)
+  if (found) s = found[0].replace(/[，。；、）)]+$/, '')
+  else if (/^\/\//.test(s)) s = 'https:' + s
+  else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) return { error: '只支持 http / https 链接：' + s.slice(0, 60) }
+  else if (/^[?&#]/.test(s) || /^[\w.-]+=[^&\s]*(&|$)/.test(s))
+    return { error: '这看起来只是链接后半段参数，缺 https:// 和域名，请粘贴完整链接（例如 https://example.com/file.zip?...）' }
+  else if (/^[\w-]+(\.[\w-]+)+(:\d+)?([/?#]|$)/.test(s))
+    s = (/^(localhost|\d+\.\d+\.\d+\.\d+)(:\d+)?([/?#]|$)/.test(s) ? 'http://' : 'https://') + s
+  else return { error: '链接不完整，缺 https:// 和域名，请粘贴完整链接：' + s.slice(0, 60) }
+  if (/\s/.test(s)) return { error: '链接里有空格，可能复制断了，请重新复制完整链接' }
+  let u
+  try { u = new URL(s) } catch { return { error: '链接格式不对，请检查后重新粘贴：' + s.slice(0, 60) } }
+  if (!/^https?:$/.test(u.protocol)) return { error: '只支持 http / https 链接' }
+  if (!u.hostname || (!u.hostname.includes('.') && u.hostname !== 'localhost'))
+    return { error: '链接缺域名，请粘贴完整链接（例如 https://example.com/file.zip）' }
+  return { url: u.href }
+}
+
 function nameFromUrl(url) {
   try {
     const u = new URL(url)
@@ -68,14 +93,35 @@ function uniqueName(dir, name, selfId) {
   for (let i = 1; ; i++) { const c = `${base} (${i})${ext}`; if (!taken.has(c) && !fs.existsSync(path.join(dir, c))) return c }
 }
 
+
+const BROWSER_HEADERS = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', accept: '*/*' }
+// 百度网盘直链路径是哈希、没文件名，真名在 Content-Disposition 里，探一次还原
+async function nameFromDisposition(url) {
+  try {
+    const r = await fetch(url, { method: 'GET', headers: { ...BROWSER_HEADERS, range: 'bytes=0-0' }, redirect: 'follow' })
+    const cd = r.headers.get('content-disposition') || ''
+    r.body?.cancel().catch(() => {})
+    let m = cd.match(/filename\*=UTF-8''([^;]+)/i) || cd.match(/filename="?([^";]+)"?/i)
+    if (!m) return null
+    let n = decodeURIComponent(m[1].trim()).replace(/[\\/:*?"<>|]/g, '_')
+    return n || null
+  } catch { return null }
+}
+
 async function runTask(task) {
   const ctl = new AbortController()
   controllers.set(task.id, ctl)
   task.status = 'probing'; task.error = null; save()
+  if (!path.extname(task.name)) {
+    const real = await nameFromDisposition(task.url)
+    if (real) { task.name = uniqueName(settings.dir, real, task.id); save() }
+  }
   const dest = path.join(settings.dir, task.name)
   try {
     const r = await engine.run({
       jobKey: task.id, urls: [task.url], destPath: dest,
+      // 百度网盘等源站会拒非浏览器 UA（回 403），面向用户的下载器用浏览器 UA
+      headers: BROWSER_HEADERS,
       segmentCount: task.segCount, signal: ctl.signal,
       onProgress: p => {
         task.done = p.done; if (p.total > 0) task.total = p.total
@@ -97,7 +143,11 @@ async function runTask(task) {
     if (ctl.signal.aborted) {
       if (task.status !== 'cancelled') task.status = 'paused'
     } else {
-      task.status = 'error'; task.error = `${e.code ? e.code + ': ' : ''}${e.message}`
+      task.status = 'error'
+      const raw = `${e.code ? e.code + ': ' : ''}${e.message}`
+      task.error = /\b403\b/.test(raw) ? '源站拒绝下载（403）：链接可能已过期，或源站限制了下载方式，请重新获取直链后再试。原始错误：' + raw
+        : /\b404\b/.test(raw) ? '源站找不到文件（404）：链接可能已失效，请重新获取直链。原始错误：' + raw
+        : raw
     }
   } finally {
     controllers.delete(task.id); speedTrack.delete(task.id); save()
@@ -132,15 +182,17 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/heartbeat') { lastBeat = Date.now(); beatSeen = true; return json(res, 200, { ok: true }) }
     if (u.pathname === '/api/state') return json(res, 200, { settings, tasks: tasks.map(view) })
     if (u.pathname === '/api/add' && req.method === 'POST') {
-      const { url, segments } = await body(req)
-      if (!/^https?:\/\//i.test(url || '')) return json(res, 400, { error: '请输入 http/https 链接' })
+      const { url: rawUrl, segments } = await body(req)
+      const norm = normalizeUrl(rawUrl)
+      if (norm.error) return json(res, 400, { error: norm.error })
+      const url = norm.url
       const id = 't' + crypto.randomBytes(6).toString('hex')
       const task = { id, url: url.trim(), name: '', total: 0, done: 0, segments: [],
         segCount: Math.max(1, Math.min(32, Number(segments) || settings.segments)),
         status: 'probing', error: null, createdAt: Date.now(), resumed: false }
       task.name = uniqueName(settings.dir, nameFromUrl(task.url), id)
       tasks.unshift(task); save(); runTask(task)
-      return json(res, 200, { ok: true, id })
+      return json(res, 200, { ok: true, id, url })
     }
     if (u.pathname === '/api/settings' && req.method === 'POST') {
       const { dir, segments } = await body(req)
