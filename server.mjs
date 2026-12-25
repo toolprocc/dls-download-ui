@@ -238,8 +238,8 @@ async function runTask(task) {
     } else {
       task.status = 'error'
       const raw = `${e.code ? e.code + ': ' : ''}${e.message}`
-      task.error = /403/.test(raw) ? `源站拒绝下载（403）：已自动换 UA/Referer 策略重试仍被拒，链接可能已过期、需登录态，或源站限制了下载方式，请重新获取直链后再试。原始错误：` + raw
-        : /404/.test(raw) ? '源站找不到文件（404）：链接可能已失效，请重新获取直链。原始错误：' + raw
+      task.error = /\b403\b/.test(raw) ? `源站拒绝下载（403）：已自动换 UA/Referer 策略重试仍被拒，链接可能已过期或文件已被源站删除、需登录态，或源站限制了下载方式，请确认链接在浏览器里能打开，或重新获取直链后再试。原始错误：` + raw
+        : /\b404\b/.test(raw) ? '源站找不到文件（404）：链接可能已失效，请重新获取直链。原始错误：' + raw
         : isNetworkErr(e) ? '连接多次被源站重置，自动续传多轮仍失败，进度已保存，点「继续下载」可接着下。原始错误：' + raw
         : raw
     }

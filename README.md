@@ -97,3 +97,9 @@ macOS 双击 start-mac.command、Linux 运行 start-linux.sh（需 Node.js 18+�
 - 文件名中文乱码修复：Content-Disposition 按 UTF-8/GBK 智能解码（百度等源站常塞 GBK 字节），旧任务乱码名续传时自动还原真名。
 - 本地包内文件名全 ASCII（DLS-Downloader/START-Windows.bat 等），Windows 资源管理器解压不再乱码。
 - 说明：本地绿色包内嵌的 DLS 引擎带一处抗重置补丁（重连退避+并发上限），界面源码本身仍只调用引擎接口。
+
+## v1.0.6 更新
+
+- 探文件大小不再只信 HEAD：HEAD 被源站拒绝（403/404/405）或不给长度时，自动改用 GET `Range: bytes=0-0` 探测总长（清华源等镜像 HEAD/GET 策略不一致），探到总长照常多段并行，不再掉进单流兜底。
+- 403/404 错误信息友好化：修复 v1.0.5 一处正则笔误导致友好提示没生效、界面裸报英文 `stream-failed: single stream failed: HTTP 403` 的问题；现在会说明已换 UA/Referer 策略重试、链接可能过期或文件已被源站删除。
+- 说明：本地绿色包内嵌引擎带探测补丁（HEAD 失败转 GET Range 探测），与 v1.0.5 抗重置补丁同在包内。
