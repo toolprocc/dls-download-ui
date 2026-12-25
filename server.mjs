@@ -7,7 +7,8 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import os from 'node:os'
-import { exec } from 'node:child_process'
+import { exec, execFile } from 'node:child_process'
+const VERSION = '1.0.7'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -28,7 +29,7 @@ const controllers = new Map()
 const speedTrack = new Map() // id -> {t, done, speed}
 
 function save() {
-  const data = { settings, tasks: tasks.map(({ ...t }) => t) }
+  const data = { settings, tasks: tasks.map(({ _savedAt, ...t }) => t) }
   fs.writeFileSync(STATE_FILE, JSON.stringify(data, null, 2))
 }
 function load() {
@@ -43,11 +44,12 @@ load()
 fs.mkdirSync(settings.dir, { recursive: true })
 fs.mkdirSync(PARTS_ROOT, { recursive: true })
 
-let dispatcher
+let dispatcher, proxyFetch
 if (process.env.HTTPS_PROXY || process.env.https_proxy) {
   try {
     const undici = await import('undici')
-    dispatcher = new undici.EnvHttpProxyAgent() // 读 env 代理，NO_PROXY 里的本地地址直连
+    dispatcher = new undici.EnvHttpProxyAgent()
+    proxyFetch = undici.fetch // 读 env 代理，NO_PROXY 里的本地地址直连
     console.log('[dls-ui] 已启用环境代理（本地地址直连）')
   } catch (e) { console.log('[dls-ui] 代理启用失败，直连模式：', e.message) }
 }
@@ -60,8 +62,17 @@ function normalizeUrl(raw) {
   let s = String(raw || '').trim().replace(/^["'“”‘’<]+|["'“”‘’>]+$/g, '')
   if (!s) return { error: '链接是空的，请粘贴完整下载链接' }
   if (/^https?:\/{3,}/i.test(s)) return { error: '链接缺域名，请粘贴完整链接（例如 https://example.com/file.zip）' }
-  const found = s.match(/https?:\/\/[^\s"'<>]+/i)
-  if (found) s = found[0].replace(/[，。；、）)]+$/, '')
+  const schemeAt = s.search(/https?:\/\//i)
+  if (schemeAt === 0) {
+    // 整串就是链接：文件名带空格/中文时不能在第一个空格处截断（截断后探测必 404），
+    // 交给 URL 解析器统一百分号编码；只有明显是「链接 + 空格 + 说明文字」才取第一段
+    const looksLikeFile = /^https?:\/\/\S+(\s[^\s]+)*\.[a-z0-9]{2,5}(\?\S*)?$/i.test(s)
+    if (!looksLikeFile && /\s/.test(s)) s = s.split(/\s+/)[0]
+    s = s.replace(/[，。；、）)]+$/, '')
+  } else if (schemeAt > 0) {
+    const found = s.match(/https?:\/\/[^\s"'<>]+/i)
+    s = found[0].replace(/[，。；、）)]+$/, '')
+  }
   else if (/^\/\//.test(s)) s = 'https:' + s
   else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) return { error: '只支持 http / https 链接：' + s.slice(0, 60) }
   else if (/^[?&#]/.test(s) || /^[\w.-]+=[^&\s]*(&|$)/.test(s))
@@ -69,7 +80,6 @@ function normalizeUrl(raw) {
   else if (/^[\w-]+(\.[\w-]+)+(:\d+)?([/?#]|$)/.test(s))
     s = (/^(localhost|\d+\.\d+\.\d+\.\d+)(:\d+)?([/?#]|$)/.test(s) ? 'http://' : 'https://') + s
   else return { error: '链接不完整，缺 https:// 和域名，请粘贴完整链接：' + s.slice(0, 60) }
-  if (/\s/.test(s)) return { error: '链接里有空格，可能复制断了，请重新复制完整链接' }
   let u
   try { u = new URL(s) } catch { return { error: '链接格式不对，请检查后重新粘贴：' + s.slice(0, 60) } }
   if (!/^https?:$/.test(u.protocol)) return { error: '只支持 http / https 链接' }
@@ -158,7 +168,7 @@ async function nameFromDisposition(url, strategies) {
   return null
 }
 
-const isNetworkErr = e => /segment-exhausted|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|UND_ERR|fetch failed|socket|terminated|aborted|stall|collapsed|degraded|no-body/i
+const isNetworkErr = e => /segment-exhausted|stream-failed|range-ignored|stall|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|UND_ERR|fetch failed|socket|terminated|aborted|stall|collapsed|degraded|no-body/i
   .test(`${e?.code || ''} ${e?.message || e}`)
 const sleepAbortable = (ms, signal) => new Promise(resolve => {
   const t = setTimeout(done, ms)
@@ -167,11 +177,122 @@ const sleepAbortable = (ms, signal) => new Promise(resolve => {
   signal?.addEventListener('abort', done, { once: true })
 })
 
+
+// ---- v1.0.7 预探测：HEAD 与 GET Range 双路、每套 UA 策略都试 ----
+// 以前只靠引擎内部探测：HEAD 被拒/不给长度、Range 回 200 不带 Accept-Ranges、
+// http 路径被中间设备掐断，都会掉进单流或直接失败且看不出原因。
+// 预探测拿到总长就传给引擎（续传布局稳定，探测偶发失败也不丢已下分段），
+// 探明不支持 Range 就自动降单连接，http 探不通自动试 https。
+async function probeOnce(url, headers, method, signal) {
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(), 8000)
+  const sig = signal ? AbortSignal.any([signal, ctl.signal]) : ctl.signal
+  try {
+    const doFetch = proxyFetch && dispatcher ? (u, o) => proxyFetch(u, { ...o, dispatcher }) : fetch
+    const r = await doFetch(url, { method, redirect: 'follow', signal: sig,
+      headers: { ...headers, 'accept-encoding': 'identity', ...(method === 'GET' ? { range: 'bytes=0-0' } : {}) } })
+    const h = n => r.headers.get(n)
+    const out = { status: r.status, finalUrl: r.url || url,
+      acceptRanges: /bytes/i.test(h('accept-ranges') || ''),
+      disposition: h('content-disposition') || '', total: 0, rangeOk: false }
+    const cr = /\/(\d+)$/.exec(h('content-range') || '')
+    if ((r.status === 206 || r.status === 416) && cr) { out.total = Number(cr[1]); out.rangeOk = r.status === 206 }
+    else if (r.status >= 200 && r.status < 300) {
+      const len = Number(h('content-length') || 0)
+      if (method === 'HEAD' && len > 0) out.total = len
+      if (method === 'GET' && r.status === 200 && len > 0) { out.total = len; out.rangeOk = false }
+    }
+    try { await r.body?.cancel() } catch {}
+    return out
+  } finally { clearTimeout(timer) }
+}
+async function probeUrl(url, strategies, signal) {
+  let best = null, lastErr = null
+  for (const headers of strategies) {
+    for (const method of ['HEAD', 'GET']) {
+      try {
+        const r = await probeOnce(url, headers, method, signal)
+        // HEAD 给总长但没声明 Accept-Ranges 时不能断定不支持分段，必须再用 GET Range 确认
+        if (r.total > 0 && (method === 'GET' || r.acceptRanges)) return { ...r, headers, rangeOk: method === 'GET' ? r.rangeOk : true }
+        if (r.total > 0 && !best) best = { ...r, headers }
+        if (!best || (r.status >= 200 && r.status < 300)) best = { ...r, headers }
+        if (r.status === 404 || r.status === 401) return { ...r, headers }
+      } catch (e) { lastErr = e; if (signal?.aborted) throw e }
+    }
+    if (best && best.status >= 200 && best.status < 300) break
+    if (lastErr && !best) break // 连不上是网络问题，换 UA 没用，别让探测拖一分钟
+  }
+  if (best) return best
+  throw lastErr || new Error('probe failed')
+}
+function friendlyError(e) {
+  const raw = `${e.code ? e.code + ': ' : ''}${e.message || e}`
+  if (/\b403\b/.test(raw)) return '源站拒绝下载（403）：已自动换 UA/Referer 策略重试仍被拒，链接可能已过期、需登录态，或源站限制下载方式。请确认链接在浏览器里能打开，或重新获取直链。原始错误：' + raw
+  if (/\b404\b/.test(raw)) return '源站找不到文件（404）：链接可能已失效或文件名被截断，请重新复制完整直链。原始错误：' + raw
+  if (/\b401\b/.test(raw)) return '源站要求登录（401）：这个链接需要账号登录态，请换公开直链。原始错误：' + raw
+  if (/ENOTFOUND|EAI_AGAIN/.test(raw)) return '域名解析失败：请检查链接域名是否写对、网络是否正常。原始错误：' + raw
+  if (/ECONNREFUSED/.test(raw)) return '连接被拒绝：源站端口没开或链接端口不对。原始错误：' + raw
+  if (/CERT|certificate|SSL|TLS/i.test(raw)) return 'HTTPS 证书校验失败：源站证书可能过期或自签。原始错误：' + raw
+  if (/ENOSPC/.test(raw)) return '磁盘空间不足：请清理下载目录所在磁盘后点「继续下载」。原始错误：' + raw
+  if (/EACCES|EPERM/.test(raw)) return '没有写入权限：请换一个下载目录（设置里改）后重试。原始错误：' + raw
+  if (/file-changed|total-mismatch/.test(raw)) return '源站文件已变化（大小与上次不一致）：已下分段无法续传，请移除任务重新添加。原始错误：' + raw
+  if (/range-ignored/.test(raw)) return '源站不支持分段下载：已自动降为单连接重试仍失败，进度已保存，可点「继续下载」。原始错误：' + raw
+  if (isNetworkErr(e)) return '连接多次被源站重置，自动续传多轮仍失败，进度已保存，点「继续下载」可接着下。原始错误：' + raw
+  return raw
+}
+
 async function runTask(task) {
   const ctl = new AbortController()
   controllers.set(task.id, ctl)
   task.status = 'probing'; task.error = null; save()
-  const strategies = headerStrategies(task.url)
+  let strategies = headerStrategies(task.url)
+  // 预探测（失败不直接判死：有历史总长就按原布局续传，引擎还会再探一次）
+  let probe = null
+  try { probe = await probeUrl(task.url, strategies, ctl.signal) } catch (e) {
+    if (ctl.signal.aborted) { task.status = 'paused'; save(); controllers.delete(task.id); return }
+    console.log('[dls-ui] 预探测失败：', e.message)
+    // http 探不通自动试 https（不少站点 http 被掐/跳转异常，https 是通的）
+    if (/^http:/i.test(task.url)) {
+      const upgraded = task.url.replace(/^http:/i, 'https:')
+      try {
+        const p2 = await probeUrl(upgraded, headerStrategies(upgraded), ctl.signal)
+        if (p2.total > 0 || (p2.status >= 200 && p2.status < 300)) {
+          task.url = upgraded; strategies = headerStrategies(task.url); probe = p2
+          task.note = 'http 探测失败，已自动切换 https 下载'
+          console.log('[dls-ui] http 探测失败，已切换 https')
+        }
+      } catch { /* https 也不通，留给引擎按原链接报错 */ }
+    }
+  }
+  if ((!probe || probe.total === 0) && /^http:/i.test(task.url) && !ctl.signal.aborted) {
+    const upgraded = task.url.replace(/^http:/i, 'https:')
+    try {
+      const p2 = await probeUrl(upgraded, headerStrategies(upgraded), ctl.signal)
+      if (p2.total > 0) {
+        task.url = upgraded; strategies = headerStrategies(task.url); probe = p2
+        task.note = 'http 探测不到文件大小，已自动切换 https 下载'
+        console.log('[dls-ui] http 探测无总长，已切换 https')
+      }
+    } catch { /* https 也不通，保持原链接 */ }
+  }
+  if (probe) {
+    if (probe.status === 404 || probe.status === 401) {
+      task.status = 'error'; task.error = friendlyError(new Error('HTTP ' + probe.status))
+      save(); controllers.delete(task.id); return
+    }
+    if (probe.total > 0) task.total = probe.total
+    task.rangeOk = probe.rangeOk
+    if (probe.total > 0 && !probe.rangeOk && task.segCount > 1) {
+      task.segCount = 1; task.note = '源站不支持分段，已自动改单连接下载'
+    }
+    const dn = parseDispositionName(probe.disposition || '')
+    if (dn && (!path.extname(task.name) || looksMojibake(task.name))) {
+      const real = dn.replace(/[\\/:*?"<>|]/g, '_').trim()
+      if (real && real !== task.name) task.name = uniqueName(settings.dir, real, task.id)
+    }
+    save()
+  }
+  if (!task.total) task.note = task.note || '源站不给文件大小，先单连接下载（进度百分比可能不准）'
   if (!path.extname(task.name) || looksMojibake(task.name)) {
     const real = await nameFromDisposition(task.url, strategies)
     if (real && real !== task.name) { task.name = uniqueName(settings.dir, real, task.id); save() }
@@ -193,10 +314,12 @@ async function runTask(task) {
             jobKey: task.id, urls: [task.url], destPath: dest,
             headers,
             segmentCount: task.segCount, maxConcurrency: concurrencyCap, signal: ctl.signal,
+            totalBytes: task.total > 0 ? task.total : undefined,
             onProgress: p => {
               task.done = p.done; if (p.total > 0) task.total = p.total
               task.segments = p.segments || []
               if (task.status === 'probing') task.status = 'downloading'
+              if (!task._savedAt || Date.now() - task._savedAt > 5000) { task._savedAt = Date.now(); save() }
               const now = Date.now(), s = speedTrack.get(task.id)
               if (s && now > s.t) {
                 const inst = Math.max(0, (p.done - s.done) / ((now - s.t) / 1000))
@@ -216,6 +339,13 @@ async function runTask(task) {
         }
       }
       if (!lastErr || ctl.signal.aborted) break
+      if (/range-ignored/.test(`${lastErr.code || ''} ${lastErr.message}`) && task.segCount > 1) {
+        task.segCount = 1; task.rangeOk = false
+        task.note = '源站不支持分段，已自动改单连接下载'; save(); continue
+      }
+      if (/total-mismatch/.test(`${lastErr.code || ''} ${lastErr.message}`) && task.total > 0 && !task._totalReset) {
+        task._totalReset = true; task.total = 0; save(); continue
+      }
       if (!isNetworkErr(lastErr) || round >= MAX_ROUNDS) break
       const backoff = Math.min(2000 * 2 ** (round - 1), 30000)
       concurrencyCap = Math.max(1, Math.ceil(concurrencyCap / 2))
@@ -237,11 +367,7 @@ async function runTask(task) {
       task.error = null
     } else {
       task.status = 'error'
-      const raw = `${e.code ? e.code + ': ' : ''}${e.message}`
-      task.error = /\b403\b/.test(raw) ? `源站拒绝下载（403）：已自动换 UA/Referer 策略重试仍被拒，链接可能已过期或文件已被源站删除、需登录态，或源站限制了下载方式，请确认链接在浏览器里能打开，或重新获取直链后再试。原始错误：` + raw
-        : /\b404\b/.test(raw) ? '源站找不到文件（404）：链接可能已失效，请重新获取直链。原始错误：' + raw
-        : isNetworkErr(e) ? '连接多次被源站重置，自动续传多轮仍失败，进度已保存，点「继续下载」可接着下。原始错误：' + raw
-        : raw
+      task.error = friendlyError(e)
     }
   } finally {
     controllers.delete(task.id); speedTrack.delete(task.id); save()
@@ -274,7 +400,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (u.pathname === '/' ) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(HTML) }
     if (u.pathname === '/api/heartbeat') { lastBeat = Date.now(); beatSeen = true; return json(res, 200, { ok: true }) }
-    if (u.pathname === '/api/state') return json(res, 200, { settings, tasks: tasks.map(view) })
+    if (u.pathname === '/api/state') return json(res, 200, { version: VERSION, settings, tasks: tasks.map(view) })
     if (u.pathname === '/api/add' && req.method === 'POST') {
       const { url: rawUrl, segments } = await body(req)
       const norm = normalizeUrl(rawUrl)
@@ -294,11 +420,17 @@ const server = http.createServer(async (req, res) => {
       if (segments) settings.segments = Math.max(1, Math.min(32, Number(segments)))
       save(); return json(res, 200, { ok: true, settings })
     }
-    const m = u.pathname.match(/^\/api\/task\/([A-Za-z0-9_-]+)\/(pause|resume|cancel|delete)$/)
+    const m = u.pathname.match(/^\/api\/task\/([A-Za-z0-9_-]+)\/(pause|resume|cancel|delete|open)$/)
     if (m && req.method === 'POST') {
       const task = tasks.find(t => t.id === m[1])
       if (!task) return json(res, 404, { error: '任务不存在' })
       const act = m[2]
+      if (act === 'open') {
+        const target = path.join(settings.dir, task.name)
+        const [cmd, args] = process.platform === 'win32' ? ['explorer.exe', ['/select,', target]]
+          : process.platform === 'darwin' ? ['open', ['-R', target]] : ['xdg-open', [settings.dir]]
+        execFile(cmd, args, () => {})
+      }
       if (act === 'pause') controllers.get(task.id)?.abort()
       if (act === 'resume' && !controllers.has(task.id) && task.status !== 'done') runTask(task)
       if (act === 'cancel') {
@@ -330,3 +462,5 @@ function listen(port, tries) {
   })
 }
 listen(PORT, 20)
+
+process.on('SIGINT', () => { save(); console.log('已停止，任务进度已保存，可续传。'); process.exit(0) })

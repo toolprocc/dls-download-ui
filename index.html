@@ -85,7 +85,7 @@ footer{color:#55628f;font-size:12px;text-align:center;margin-top:32px}
 }
 </style></head><body><div class="wrap">
 <header><div class="logo">★</div><h1>DLS <b>下载器</b></h1></header>
-<p class="sub">自研分段引擎 · 多段并行 · 断点续传 —— 官方没给界面，我们补了一个</p>
+<p class="sub">自研分段引擎 · 多段并行 · 断点续传 —— 官方没给界面，我们补了一个 · v1.0.7</p>
 
 <div class="stats">
   <div class="stat"><div class="k">总下载速度</div><div class="v" id="stSpeed">—</div></div>
@@ -168,11 +168,14 @@ async function refresh(){
     const segTotal=t.total>0&&t.segCount?t.total/t.segCount:0
     const segBars=(t.segments&&t.segments.length?t.segments:Array(t.segCount).fill(0))
       .map(v=>`<i><b style="width:${segTotal?Math.min(100,v/segTotal*100):0}%"></b></i>`).join('')
-    const eta=t.speed>0&&t.total>t.done?Math.ceil((t.total-t.done)/t.speed)+' 秒':'—'
+    const etaSec=t.speed>0&&t.total>t.done?Math.ceil((t.total-t.done)/t.speed):0
+    const eta=etaSec?etaSec>=3600?Math.floor(etaSec/3600)+' 小时 '+Math.floor(etaSec%3600/60)+' 分':etaSec>=60?Math.floor(etaSec/60)+' 分 '+(etaSec%60)+' 秒':etaSec+' 秒':'—'
     const acts=[]
     if(t.status==='downloading'||t.status==='probing')acts.push(`<button class="ghost" onclick="act('${t.id}','pause')">暂停</button>`)
     if(t.status==='paused'||t.status==='error')acts.push(`<button class="ghost" onclick="act('${t.id}','resume')">继续下载</button>`)
     if(t.status!=='done'&&t.status!=='cancelled')acts.push(`<button class="ghost danger" onclick="act('${t.id}','cancel')">取消</button>`)
+    if(t.status==='done')acts.push(`<button class="ghost" onclick="act('${t.id}','open')">打开所在文件夹</button>`)
+    acts.push(`<button class="ghost" onclick="copyText('${t.id}')">复制链接</button>`)
     acts.push(`<button class="ghost" onclick="act('${t.id}','delete')">移除</button>`)
     return `<div class="task">
       <div class="thead"><div><div class="tname">${esc(t.name)}</div><div class="turl">${esc(t.url)}</div></div>
@@ -180,7 +183,8 @@ async function refresh(){
       <div class="bar"><div class="fill" style="width:${t.pct}%"></div></div>
       <div class="segs">${segBars}</div>
       <div class="meta"><span><b>${t.pct.toFixed(1)}%</b></span><span>${fmt(t.done)} / ${t.total?fmt(t.total):'未知大小'}</span>
-      <span>速度 <b>${t.speed?fmt(t.speed)+'/s':'—'}</b></span><span>${t.segCount} 段并行</span><span>剩余 ${eta}</span></div>
+      <span>速度 <b>${t.speed?fmt(t.speed)+'/s':'—'}</b></span><span>${t.segCount} 段并行</span><span>剩余 ${eta}</span>${t.rangeOk===false?'<span>单连接（源站不支持分段）</span>':''}</div>
+      ${t.note?`<div class="err" style="color:#fde047">${esc(t.note)}</div>`:''}
       ${t.error?`<div class="err">${esc(t.error)}</div>`:''}
       <div class="acts">${acts.join('')}</div></div>`
   }).join('')
@@ -196,15 +200,21 @@ function normalizeUrl(raw){
   let s=String(raw||'').trim().replace(/^["'“”‘’<]+|["'“”‘’>]+$/g,'')
   if(!s)return{error:'链接是空的，请粘贴完整下载链接'}
   if(/^https?:\/{3,}/i.test(s))return{error:'链接缺域名，请粘贴完整链接（例如 https://example.com/file.zip）'}
-  const found=s.match(/https?:\/\/[^\s"'<>]+/i)   // 从一整段文字里抠出链接
-  if(found)s=found[0].replace(/[，。；、）)]+$/,'')
+  const schemeAt=s.search(/https?:\/\//i)
+  if(schemeAt===0){
+    const looksLikeFile=/^https?:\/\/\S+(\s[^\s]+)*\.[a-z0-9]{2,5}(\?\S*)?$/i.test(s)
+    if(!looksLikeFile&&/\s/.test(s))s=s.split(/\s+/)[0]
+    s=s.replace(/[，。；、）)]+$/,'')
+  }else if(schemeAt>0){
+    const found=s.match(/https?:\/\/[^\s"'<>]+/i)
+    s=found[0].replace(/[，。；、）)]+$/,'')
+  }
   else if(/^\/\//.test(s))s='https:'+s
   else if(/^[a-z][a-z0-9+.-]*:\/\//i.test(s))return{error:'只支持 http / https 链接：'+s.slice(0,60)}
   else if(/^[?&#]/.test(s)||/^[\w.-]+=[^&\s]*(&|$)/.test(s))
     return{error:'这看起来只是链接后半段参数，缺 https:// 和域名，请粘贴完整链接（例如 https://example.com/file.zip?...）'}
   else if(/^[\w-]+(\.[\w-]+)+(:\d+)?([/?#]|$)/.test(s))s=(/^(localhost|\d+\.\d+\.\d+\.\d+)(:\d+)?([/?#]|$)/.test(s)?'http://':'https://')+s
   else return{error:'链接不完整，缺 https:// 和域名，请粘贴完整链接：'+s.slice(0,60)}
-  if(/\s/.test(s))return{error:'链接里有空格，可能复制断了，请重新复制完整链接'}
   let u;try{u=new URL(s)}catch{return{error:'链接格式不对，请检查后重新粘贴：'+s.slice(0,60)}}
   if(!/^https?:$/.test(u.protocol))return{error:'只支持 http / https 链接'}
   if(!u.hostname||(!u.hostname.includes('.')&&u.hostname!=='localhost'))return{error:'链接缺域名，请粘贴完整链接（例如 https://example.com/file.zip）'}
@@ -238,6 +248,7 @@ async function add(){
   $('urls').value='';hideMsg();closeModal();refresh()
   toast('已添加 '+added+' 个下载任务')
 }
+function copyText(id){const t=lastTasks.find(x=>x.id===id);if(t)navigator.clipboard?.writeText(t.url).then(()=>toast('链接已复制'))}
 async function act(id,a){try{const r=await fetch(`/api/task/${id}/${a}`,{method:'POST'});const d=await r.json().catch(()=>({}));if(!r.ok||d.error)toast('操作失败：'+(d.error||r.status))}catch(e){toast('操作失败，连不上本地服务：'+e.message)}setTimeout(refresh,300)}
 async function batch(a){
   for(const t of lastTasks){
