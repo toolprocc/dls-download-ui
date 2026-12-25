@@ -6,18 +6,23 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import os from 'node:os'
+import { exec } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ENGINE_PATH = process.env.DLS_ENGINE ||
-  path.join(HERE, '../dsh-download-server/lib/engine/index.js')
+  (fs.existsSync(path.join(HERE, 'lib/engine/index.js')) ? path.join(HERE, 'lib/engine/index.js')
+   : path.join(HERE, '../dsh-download-server/lib/engine/index.js'))
 const { Engine } = await import(ENGINE_PATH)
 
 const PORT = Number(process.env.PORT || 18923)
-const STATE_FILE = path.join(HERE, 'tasks.json')
-const PARTS_ROOT = path.join(HERE, 'parts')
+const DATA_ROOT = process.env.DLS_DATA || path.join(HERE, '..', 'data')
+fs.mkdirSync(DATA_ROOT, { recursive: true })
+const STATE_FILE = path.join(DATA_ROOT, 'tasks.json')
+const PARTS_ROOT = path.join(DATA_ROOT, 'parts')
 
-let settings = { dir: path.join(HERE, 'downloads'), segments: 8 }
+let settings = { dir: path.join(os.homedir(), 'Downloads'), segments: 8 }
 let tasks = [] // {id,url,name,total,done,segments:[],segCount,status,error,createdAt,finishedAt,resumed}
 const controllers = new Map()
 const speedTrack = new Map() // id -> {t, done, speed}
@@ -41,7 +46,7 @@ fs.mkdirSync(PARTS_ROOT, { recursive: true })
 let dispatcher
 if (process.env.HTTPS_PROXY || process.env.https_proxy) {
   try {
-    const undici = await import(path.join(path.dirname(ENGINE_PATH), '../../node_modules/undici/index.js'))
+    const undici = await import('undici')
     dispatcher = new undici.EnvHttpProxyAgent() // 读 env 代理，NO_PROXY 里的本地地址直连
     console.log('[dls-ui] 已启用环境代理（本地地址直连）')
   } catch (e) { console.log('[dls-ui] 代理启用失败，直连模式：', e.message) }
@@ -116,10 +121,15 @@ async function body(req) {
   try { return JSON.parse(Buffer.concat(chunks).toString() || '{}') } catch { return {} }
 }
 
+let lastBeat = Date.now(), beatSeen = false
+if (process.env.DLS_AUTOSTOP === '1') setInterval(() => {
+  if (beatSeen && Date.now() - lastBeat > 20000) { console.log('浏览器窗口已关闭，DLS 下载器退出（任务进度已保存，可续传）'); process.exit(0) }
+}, 3000)
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://127.0.0.1')
   try {
     if (u.pathname === '/' ) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(HTML) }
+    if (u.pathname === '/api/heartbeat') { lastBeat = Date.now(); beatSeen = true; return json(res, 200, { ok: true }) }
     if (u.pathname === '/api/state') return json(res, 200, { settings, tasks: tasks.map(view) })
     if (u.pathname === '/api/add' && req.method === 'POST') {
       const { url, segments } = await body(req)
@@ -161,4 +171,16 @@ const server = http.createServer(async (req, res) => {
     json(res, 404, { error: 'not found' })
   } catch (e) { json(res, 500, { error: e.message }) }
 })
-server.listen(PORT, '127.0.0.1', () => console.log(`DLS 下载器界面：http://127.0.0.1:${PORT}  下载目录：${settings.dir}`))
+function listen(port, tries) {
+  server.once('error', e => { if (e.code === 'EADDRINUSE' && tries > 0) listen(port + 1, tries - 1); else throw e })
+  server.listen(port, '127.0.0.1', () => {
+    const url = `http://127.0.0.1:${port}`
+    console.log(`DLS 下载器已启动：${url}  下载目录：${settings.dir}`)
+    console.log('关闭浏览器窗口后自动退出；也可在此窗口按 Ctrl+C 停止。')
+    if (process.env.DLS_NO_OPEN !== '1') {
+      const cmd = process.platform === 'win32' ? `start "" "${url}"` : process.platform === 'darwin' ? `open "${url}"` : `xdg-open "${url}"`
+      exec(cmd, () => {})
+    }
+  })
+}
+listen(PORT, 20)

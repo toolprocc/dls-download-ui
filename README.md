@@ -6,6 +6,11 @@ DLS 本身是 DeepSeek Harness 的持久下载队列插件，自研分段引擎�
 但官方目前没有面向人的界面（作者说下一版才做）。我们「开源真探」真测完之后，
 顺手给它写了这个界面，源码直接公开，谁都能用、都能改。
 
+## 在线演示 / 测试链接
+
+- **网页演示**：https://www.toolpro.cc/tool/dls-downloader （界面交互演示，本地版也在此页下载）
+- **本地版直下**：https://www.toolpro.cc/downloads/dls-ui-local.zip （Windows 解压双击即用，32MB）
+
 ## 功能
 
 - 粘贴链接添加下载（支持一行一个、批量添加）
@@ -67,3 +72,10 @@ node server.mjs
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。
+
+## 本地版（双击即用）
+
+不想装 Node、不想敲命令，用本地绿色包：解压后 Windows 双击
+「双击启动-DLS下载器.bat」自动打开界面（内嵌 Node 运行时，约 32MB）；
+macOS 双击「启动-mac.command」、Linux 运行「启动-linux.sh」（需 Node.js 18+）。
+下载默认存到系统「下载」文件夹，关闭浏览器窗口后程序自动退出，进度可续传。

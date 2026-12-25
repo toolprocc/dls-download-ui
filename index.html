@@ -202,4 +202,4 @@ async function saveSettings(){
   $('saved').textContent='已保存 ✓';setTimeout(()=>$('saved').textContent='',2000)
 }
 refresh();setInterval(refresh,600)
-</script></body></html>
+</script><script>setInterval(()=>fetch('/api/heartbeat').catch(()=>{}),5000);fetch('/api/heartbeat').catch(()=>{})</script></body></html>
