@@ -8,13 +8,13 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import os from 'node:os'
 import { exec } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ENGINE_PATH = process.env.DLS_ENGINE ||
   (fs.existsSync(path.join(HERE, 'lib/engine/index.js')) ? path.join(HERE, 'lib/engine/index.js')
    : path.join(HERE, '../dsh-download-server/lib/engine/index.js'))
-const { Engine } = await import(ENGINE_PATH)
+const { Engine } = await import(pathToFileURL(ENGINE_PATH).href)
 
 const PORT = Number(process.env.PORT || 18923)
 const DATA_ROOT = process.env.DLS_DATA || path.join(HERE, '..', 'data')
