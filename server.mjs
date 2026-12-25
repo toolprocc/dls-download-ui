@@ -1,0 +1,164 @@
+// DLS 下载器 · 面向用户的操作界面
+// 底层：DLS 自研分段引擎 lib/engine（纯 Node），暂停=AbortSignal，续传=part 文件自动恢复
+// 启动：node server.mjs   访问：http://127.0.0.1:18923 （只绑本机）
+import http from 'node:http'
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const ENGINE_PATH = process.env.DLS_ENGINE ||
+  path.join(HERE, '../dsh-download-server/lib/engine/index.js')
+const { Engine } = await import(ENGINE_PATH)
+
+const PORT = Number(process.env.PORT || 18923)
+const STATE_FILE = path.join(HERE, 'tasks.json')
+const PARTS_ROOT = path.join(HERE, 'parts')
+
+let settings = { dir: path.join(HERE, 'downloads'), segments: 8 }
+let tasks = [] // {id,url,name,total,done,segments:[],segCount,status,error,createdAt,finishedAt,resumed}
+const controllers = new Map()
+const speedTrack = new Map() // id -> {t, done, speed}
+
+function save() {
+  const data = { settings, tasks: tasks.map(({ ...t }) => t) }
+  fs.writeFileSync(STATE_FILE, JSON.stringify(data, null, 2))
+}
+function load() {
+  try {
+    const d = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))
+    settings = { ...settings, ...d.settings }
+    tasks = d.tasks || []
+    for (const t of tasks) if (t.status === 'downloading' || t.status === 'probing') t.status = 'paused'
+  } catch {}
+}
+load()
+fs.mkdirSync(settings.dir, { recursive: true })
+fs.mkdirSync(PARTS_ROOT, { recursive: true })
+
+let dispatcher
+if (process.env.HTTPS_PROXY || process.env.https_proxy) {
+  try {
+    const undici = await import(path.join(path.dirname(ENGINE_PATH), '../../node_modules/undici/index.js'))
+    dispatcher = new undici.EnvHttpProxyAgent() // 读 env 代理，NO_PROXY 里的本地地址直连
+    console.log('[dls-ui] 已启用环境代理（本地地址直连）')
+  } catch (e) { console.log('[dls-ui] 代理启用失败，直连模式：', e.message) }
+}
+const engine = new Engine({ root: PARTS_ROOT, concurrency: 16, dispatcher, log: (l, m) => console.log('[engine]', l, m) })
+
+function nameFromUrl(url) {
+  try {
+    const u = new URL(url)
+    let n = decodeURIComponent(path.basename(u.pathname)) || 'download.bin'
+    n = n.replace(/[\\/:*?"<>|]/g, '_')
+    return n
+  } catch { return 'download.bin' }
+}
+function uniqueName(dir, name, selfId) {
+  const taken = new Set(tasks.filter(t => t.id !== selfId).map(t => t.name))
+  if (!taken.has(name) && !fs.existsSync(path.join(dir, name))) return name
+  const ext = path.extname(name), base = name.slice(0, name.length - ext.length)
+  for (let i = 1; ; i++) { const c = `${base} (${i})${ext}`; if (!taken.has(c) && !fs.existsSync(path.join(dir, c))) return c }
+}
+
+async function runTask(task) {
+  const ctl = new AbortController()
+  controllers.set(task.id, ctl)
+  task.status = 'probing'; task.error = null; save()
+  const dest = path.join(settings.dir, task.name)
+  try {
+    const r = await engine.run({
+      jobKey: task.id, urls: [task.url], destPath: dest,
+      segmentCount: task.segCount, signal: ctl.signal,
+      onProgress: p => {
+        task.done = p.done; if (p.total > 0) task.total = p.total
+        task.segments = p.segments || []
+        if (task.status === 'probing') task.status = 'downloading'
+        const now = Date.now(), s = speedTrack.get(task.id)
+        if (s && now > s.t) {
+          const inst = Math.max(0, (p.done - s.done) / ((now - s.t) / 1000))
+          s.speed = s.speed ? s.speed * 0.6 + inst * 0.4 : inst
+          s.t = now; s.done = p.done
+        } else speedTrack.set(task.id, { t: now, done: p.done, speed: 0 })
+      },
+      onEvent: e => { if (e.type === 'probed' && e.total > 0) task.total = e.total },
+    })
+    task.done = r.bytes; task.total = r.total > 0 ? r.total : r.bytes
+    task.resumed = !!r.resumed
+    task.status = 'done'; task.finishedAt = Date.now()
+  } catch (e) {
+    if (ctl.signal.aborted) {
+      if (task.status !== 'cancelled') task.status = 'paused'
+    } else {
+      task.status = 'error'; task.error = `${e.code ? e.code + ': ' : ''}${e.message}`
+    }
+  } finally {
+    controllers.delete(task.id); speedTrack.delete(task.id); save()
+  }
+}
+
+function view(task) {
+  const s = speedTrack.get(task.id)
+  return { ...task, speed: task.status === 'downloading' && s ? Math.round(s.speed) : 0,
+    pct: task.total > 0 ? Math.min(100, task.done / task.total * 100) : 0 }
+}
+
+const HTML = fs.readFileSync(path.join(HERE, 'index.html'), 'utf8')
+
+function json(res, code, obj) {
+  const b = JSON.stringify(obj)
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }); res.end(b)
+}
+async function body(req) {
+  const chunks = []; for await (const c of req) chunks.push(c)
+  try { return JSON.parse(Buffer.concat(chunks).toString() || '{}') } catch { return {} }
+}
+
+const server = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://127.0.0.1')
+  try {
+    if (u.pathname === '/' ) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(HTML) }
+    if (u.pathname === '/api/state') return json(res, 200, { settings, tasks: tasks.map(view) })
+    if (u.pathname === '/api/add' && req.method === 'POST') {
+      const { url, segments } = await body(req)
+      if (!/^https?:\/\//i.test(url || '')) return json(res, 400, { error: '请输入 http/https 链接' })
+      const id = 't' + crypto.randomBytes(6).toString('hex')
+      const task = { id, url: url.trim(), name: '', total: 0, done: 0, segments: [],
+        segCount: Math.max(1, Math.min(32, Number(segments) || settings.segments)),
+        status: 'probing', error: null, createdAt: Date.now(), resumed: false }
+      task.name = uniqueName(settings.dir, nameFromUrl(task.url), id)
+      tasks.unshift(task); save(); runTask(task)
+      return json(res, 200, { ok: true, id })
+    }
+    if (u.pathname === '/api/settings' && req.method === 'POST') {
+      const { dir, segments } = await body(req)
+      if (dir) { settings.dir = path.resolve(dir); fs.mkdirSync(settings.dir, { recursive: true }) }
+      if (segments) settings.segments = Math.max(1, Math.min(32, Number(segments)))
+      save(); return json(res, 200, { ok: true, settings })
+    }
+    const m = u.pathname.match(/^\/api\/task\/([A-Za-z0-9_-]+)\/(pause|resume|cancel|delete)$/)
+    if (m && req.method === 'POST') {
+      const task = tasks.find(t => t.id === m[1])
+      if (!task) return json(res, 404, { error: '任务不存在' })
+      const act = m[2]
+      if (act === 'pause') controllers.get(task.id)?.abort()
+      if (act === 'resume' && !controllers.has(task.id) && task.status !== 'done') runTask(task)
+      if (act === 'cancel') {
+        task.status = 'cancelled'; controllers.get(task.id)?.abort()
+        setTimeout(() => fsp.rm(path.join(PARTS_ROOT, task.id), { recursive: true, force: true }), 800)
+        task.done = 0; task.segments = []; save()
+      }
+      if (act === 'delete') {
+        controllers.get(task.id)?.abort()
+        tasks = tasks.filter(t => t.id !== task.id)
+        setTimeout(() => fsp.rm(path.join(PARTS_ROOT, task.id), { recursive: true, force: true }), 800)
+        save()
+      }
+      return json(res, 200, { ok: true })
+    }
+    json(res, 404, { error: 'not found' })
+  } catch (e) { json(res, 500, { error: e.message }) }
+})
+server.listen(PORT, '127.0.0.1', () => console.log(`DLS 下载器界面：http://127.0.0.1:${PORT}  下载目录：${settings.dir}`))

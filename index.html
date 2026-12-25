@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DLS 下载器 · 开源真探</title>
+<style>
+*{box-sizing:border-box;margin:0}body{font-family:"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;background:#070b1a;color:#e8ecff;min-height:100vh;
+background-image:radial-gradient(900px 500px at 85% -10%,rgba(124,58,237,.35),transparent 60%),radial-gradient(800px 500px at -10% 110%,rgba(34,211,238,.22),transparent 60%)}
+.wrap{max-width:1040px;margin:0 auto;padding:32px 22px 60px}
+header{display:flex;align-items:center;gap:16px}
+.logo{width:54px;height:54px;flex:none;border-radius:50%;border:5px solid transparent;background:linear-gradient(#0b1026,#0b1026) padding-box,linear-gradient(135deg,#22d3ee,#a855f7) border-box;display:grid;place-items:center;font-size:24px;color:#facc15;position:relative}
+.logo:after{content:"";position:absolute;width:22px;height:7px;border-radius:4px;background:linear-gradient(90deg,#22d3ee,#a855f7);right:-13px;bottom:-4px;transform:rotate(45deg)}
+h1{font-size:29px;letter-spacing:1px}h1 b{background:linear-gradient(90deg,#22d3ee,#a855f7);-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{color:#93a0c9;font-size:14px;margin:4px 0 22px 70px}
+button{border:0;border-radius:12px;padding:12px 22px;font-size:15px;font-weight:700;cursor:pointer;background:linear-gradient(90deg,#22d3ee,#a855f7);color:#fff}
+button:hover{filter:brightness(1.15)}button.ghost{background:rgba(124,140,255,.14);color:#c7d0ff;padding:8px 14px;font-size:13px;border:1px solid rgba(124,140,255,.3)}
+button.danger{color:#fda4af}
+input[type=text],textarea,select{background:#0a0f28;border:1px solid rgba(124,140,255,.35);border-radius:12px;color:#fff;padding:13px 15px;font-size:15px;outline:none;font-family:inherit}
+input:focus,textarea:focus{border-color:#22d3ee;box-shadow:0 0 0 3px rgba(34,211,238,.18)}
+/* 概览：数字卡 + 速度曲线（借鉴 ariaNg / qBittorrent WebUI 的概览做法） */
+.stats{display:grid;grid-template-columns:repeat(4,1fr) 1.6fr;gap:14px;margin-bottom:18px}
+.stat{background:rgba(17,24,54,.72);border:1px solid rgba(124,140,255,.25);border-radius:16px;padding:16px 18px}
+.stat .k{color:#93a0c9;font-size:12px}.stat .v{font-size:24px;font-weight:800;margin-top:5px}
+.stat .v small{font-size:13px;color:#93a0c9}
+#chart{width:100%;height:56px;display:block}
+/* 工具条：新建 / 搜索 / 状态筛选 / 批量（成熟下载器标配） */
+.toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+.toolbar input{flex:1;min-width:180px;padding:11px 14px;font-size:14px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tab{background:rgba(124,140,255,.12);color:#aeb9e8;border:1px solid rgba(124,140,255,.25);padding:9px 15px;border-radius:999px;font-size:13px;cursor:pointer}
+.tab.on{background:linear-gradient(90deg,#22d3ee,#a855f7);color:#fff;border-color:transparent;font-weight:700}
+.task{background:rgba(17,24,54,.72);border:1px solid rgba(124,140,255,.22);border-radius:16px;padding:17px 20px;margin-bottom:13px}
+.thead{display:flex;justify-content:space-between;gap:14px;align-items:flex-start}
+.tname{font-size:16px;font-weight:700;word-break:break-all}
+.turl{color:#6f7cab;font-size:12px;word-break:break-all;margin-top:3px}
+.badge{flex:none;font-size:12px;font-weight:700;padding:5px 12px;border-radius:999px}
+.b-downloading{background:rgba(34,211,238,.16);color:#67e8f9}.b-probing{background:rgba(250,204,21,.15);color:#fde047}
+.b-paused{background:rgba(250,204,21,.15);color:#fde047}.b-done{background:rgba(74,222,128,.16);color:#86efac}
+.b-error,.b-cancelled{background:rgba(244,114,182,.15);color:#f9a8d4}
+.bar{height:12px;background:#0a0f28;border-radius:99px;overflow:hidden;margin:13px 0 7px;border:1px solid rgba(124,140,255,.2)}
+.fill{height:100%;border-radius:99px;background:linear-gradient(90deg,#22d3ee,#818cf8,#a855f7);transition:width .4s}
+.segs{display:flex;gap:3px;margin:6px 0 10px}.segs i{flex:1;height:6px;border-radius:3px;background:#141c42;overflow:hidden;position:relative}
+.segs i b{position:absolute;inset:0;width:0;background:#22d3ee;display:block}
+.meta{display:flex;gap:18px;flex-wrap:wrap;color:#93a0c9;font-size:13px}.meta b{color:#fff}
+.acts{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.empty{text-align:center;color:#6f7cab;padding:44px 0;border:1px dashed rgba(124,140,255,.3);border-radius:16px}
+.err{color:#f9a8d4;font-size:13px;margin-top:8px}
+.card{background:rgba(17,24,54,.72);border:1px solid rgba(124,140,255,.25);border-radius:18px;padding:20px;margin-top:22px}
+.card h2{font-size:16px;margin-bottom:14px;color:#c7d0ff}
+.settings{display:flex;gap:12px;flex-wrap:wrap;align-items:center;color:#93a0c9;font-size:13px}
+.settings input{flex:1;min-width:220px;padding:11px 13px;font-size:13px}
+footer{color:#55628f;font-size:12px;text-align:center;margin-top:32px}
+/* 添加任务弹窗 */
+.mask{position:fixed;inset:0;background:rgba(3,5,16,.72);display:none;place-items:center;z-index:9;padding:18px}
+.mask.open{display:grid}
+.modal{background:#101736;border:1px solid rgba(124,140,255,.4);border-radius:20px;padding:26px;width:min(560px,100%);box-shadow:0 30px 80px rgba(0,0,0,.6)}
+.modal h2{font-size:19px;margin-bottom:6px}.modal p{color:#93a0c9;font-size:13px;margin-bottom:14px}
+.modal textarea{width:100%;height:110px;resize:vertical}
+.modal .row{display:flex;gap:12px;align-items:center;margin-top:16px;flex-wrap:wrap;color:#93a0c9;font-size:14px}
+.modal .row .sp{flex:1}
+/* 移动端：窄屏卡片堆叠、大按钮、单列 */
+@media (max-width:640px){
+ .wrap{padding:20px 14px 44px}
+ header{gap:12px}.logo{width:44px;height:44px;font-size:20px}
+ h1{font-size:23px}.sub{margin:4px 0 16px 56px;font-size:12px}
+ .stats{grid-template-columns:1fr 1fr}.stat.chart{grid-column:1/-1}
+ .stat .v{font-size:20px}
+ .toolbar{flex-direction:column;align-items:stretch}
+ .toolbar>button{padding:16px;font-size:16px}
+ .toolbar input{padding:15px;font-size:16px}
+ .tabs{display:grid;grid-template-columns:repeat(4,1fr)}
+ .tab{padding:12px 4px;text-align:center;font-size:13px}
+ .task{padding:16px}
+ .thead{flex-direction:column;gap:8px}
+ .meta{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px}
+ .acts{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+ .acts button{padding:14px;font-size:15px}
+ .bar{height:14px}
+ .settings{flex-direction:column;align-items:stretch}
+ .settings input{padding:14px;font-size:14px}
+ .settings button{padding:14px;font-size:15px}
+ .modal{padding:20px}.modal .row button{flex:1;padding:15px}
+}
+</style></head><body><div class="wrap">
+<header><div class="logo">★</div><h1>DLS <b>下载器</b></h1></header>
+<p class="sub">自研分段引擎 · 多段并行 · 断点续传 —— 官方没给界面，我们补了一个</p>
+
+<div class="stats">
+  <div class="stat"><div class="k">总下载速度</div><div class="v" id="stSpeed">—</div></div>
+  <div class="stat"><div class="k">活动任务</div><div class="v" id="stActive">0</div></div>
+  <div class="stat"><div class="k">已完成</div><div class="v" id="stDone">0</div></div>
+  <div class="stat"><div class="k">累计下载</div><div class="v" id="stBytes">—</div></div>
+  <div class="stat chart"><div class="k">速度曲线</div><canvas id="chart" width="420" height="56"></canvas></div>
+</div>
+
+<div class="toolbar">
+  <button onclick="openModal()">＋ 新建任务</button>
+  <input type="text" id="q" placeholder="搜索任务…" oninput="refresh()">
+  <div class="tabs" id="tabs"></div>
+  <button class="ghost" onclick="batch('pause')">全部暂停</button>
+  <button class="ghost" onclick="batch('resume')">全部继续</button>
+</div>
+
+<div id="list"></div>
+
+<div class="card"><h2>设置</h2>
+  <div class="settings">
+    <span>下载目录</span><input type="text" id="dir">
+    <span>默认分段</span>
+    <select id="segs"><option>1</option><option>4</option><option selected>8</option><option>16</option><option>32</option></select>
+    <button class="ghost" onclick="saveSettings()">保存设置</button><span id="saved"></span>
+  </div>
+</div>
+<footer>暂停不丢进度，继续只补缺口 · 操作习惯参考 ariaNg 等成熟下载器 · 服务只绑 127.0.0.1</footer>
+</div>
+
+<div class="mask" id="mask" onclick="if(event.target===this)closeModal()">
+  <div class="modal">
+    <h2>新建下载任务</h2><p>粘贴链接，一行一个，http / https 都行</p>
+    <textarea id="urls" placeholder="https://example.com/file.zip"></textarea>
+    <div class="row"><span>分段</span>
+      <select id="msegs"><option>1</option><option>4</option><option selected>8</option><option>16</option><option>32</option></select>
+      <span class="sp"></span>
+      <button class="ghost" onclick="closeModal()">取消</button>
+      <button onclick="add()">开始下载</button>
+    </div>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id)
+const fmt=n=>{if(!n&&n!==0)return'—';const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(n>=100?0:1)+' '+u[i]}
+const ST={probing:'探测中',downloading:'下载中',paused:'已暂停 · 可续传',done:'已完成',error:'出错',cancelled:'已取消'}
+const FILTERS=[['all','全部'],['downloading','下载中'],['paused','已暂停'],['done','已完成']]
+let filter='all',dirInit=false,history=[],lastTasks=[]
+$('tabs').innerHTML=FILTERS.map(([k,v])=>`<span class="tab${k==='all'?' on':''}" data-k="${k}" onclick="setFilter('${k}')">${v}</span>`).join('')
+function setFilter(k){filter=k;document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.k===k));refresh()}
+function openModal(){$('mask').classList.add('open');$('urls').focus()}
+function closeModal(){$('mask').classList.remove('open')}
+function drawChart(){
+  const c=$('chart'),x=c.getContext('2d');x.clearRect(0,0,c.width,c.height)
+  if(history.length<2)return
+  const max=Math.max(...history,1024)
+  x.beginPath()
+  history.forEach((v,i)=>{const px=i/(59)*c.width,py=c.height-4-(v/max)*(c.height-10);i?x.lineTo(px,py):x.moveTo(px,py)})
+  x.strokeStyle='#22d3ee';x.lineWidth=2.5;x.stroke()
+  x.lineTo((history.length-1)/59*c.width,c.height);x.lineTo(0,c.height);x.closePath()
+  const g=x.createLinearGradient(0,0,0,c.height);g.addColorStop(0,'rgba(34,211,238,.35)');g.addColorStop(1,'rgba(168,85,247,.05)')
+  x.fillStyle=g;x.fill()
+}
+async function refresh(){
+  const s=await (await fetch('/api/state')).json();lastTasks=s.tasks
+  if(!dirInit){$('dir').value=s.settings.dir;$('segs').value=String(s.settings.segments);$('msegs').value=String(s.settings.segments);dirInit=true}
+  const speed=s.tasks.reduce((a,t)=>a+(t.speed||0),0)
+  history.push(speed);if(history.length>60)history.shift();drawChart()
+  $('stSpeed').innerHTML=speed?fmt(speed)+'<small>/s</small>':'—'
+  $('stActive').textContent=s.tasks.filter(t=>t.status==='downloading'||t.status==='probing').length
+  $('stDone').textContent=s.tasks.filter(t=>t.status==='done').length
+  $('stBytes').textContent=fmt(s.tasks.reduce((a,t)=>a+(t.done||0),0))
+  const q=$('q').value.trim().toLowerCase()
+  const tasks=s.tasks.filter(t=>(filter==='all'||t.status===filter||(filter==='downloading'&&t.status==='probing'))&&(!q||t.name.toLowerCase().includes(q)))
+  const list=$('list')
+  if(!tasks.length){list.innerHTML='<div class="empty">没有符合条件的任务，点「新建任务」添加</div>';return}
+  list.innerHTML=tasks.map(t=>{
+    const segTotal=t.total>0&&t.segCount?t.total/t.segCount:0
+    const segBars=(t.segments&&t.segments.length?t.segments:Array(t.segCount).fill(0))
+      .map(v=>`<i><b style="width:${segTotal?Math.min(100,v/segTotal*100):0}%"></b></i>`).join('')
+    const eta=t.speed>0&&t.total>t.done?Math.ceil((t.total-t.done)/t.speed)+' 秒':'—'
+    const acts=[]
+    if(t.status==='downloading'||t.status==='probing')acts.push(`<button class="ghost" onclick="act('${t.id}','pause')">暂停</button>`)
+    if(t.status==='paused'||t.status==='error')acts.push(`<button class="ghost" onclick="act('${t.id}','resume')">继续下载</button>`)
+    if(t.status!=='done'&&t.status!=='cancelled')acts.push(`<button class="ghost danger" onclick="act('${t.id}','cancel')">取消</button>`)
+    acts.push(`<button class="ghost" onclick="act('${t.id}','delete')">移除</button>`)
+    return `<div class="task">
+      <div class="thead"><div><div class="tname">${esc(t.name)}</div><div class="turl">${esc(t.url)}</div></div>
+      <span class="badge b-${t.status}">${ST[t.status]||t.status}${t.resumed&&t.status==='done'?' · 续传完成':''}</span></div>
+      <div class="bar"><div class="fill" style="width:${t.pct}%"></div></div>
+      <div class="segs">${segBars}</div>
+      <div class="meta"><span><b>${t.pct.toFixed(1)}%</b></span><span>${fmt(t.done)} / ${t.total?fmt(t.total):'未知大小'}</span>
+      <span>速度 <b>${t.speed?fmt(t.speed)+'/s':'—'}</b></span><span>${t.segCount} 段并行</span><span>剩余 ${eta}</span></div>
+      ${t.error?`<div class="err">${esc(t.error)}</div>`:''}
+      <div class="acts">${acts.join('')}</div></div>`
+  }).join('')
+}
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+async function add(){
+  const urls=$('urls').value.split('\n').map(s=>s.trim()).filter(Boolean)
+  if(!urls.length)return
+  for(const url of urls){
+    const r=await fetch('/api/add',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url,segments:+$('msegs').value})})
+    const d=await r.json();if(d.error)alert(d.error)
+  }
+  $('urls').value='';closeModal();refresh()
+}
+async function act(id,a){await fetch(`/api/task/${id}/${a}`,{method:'POST'});setTimeout(refresh,300)}
+async function batch(a){
+  for(const t of lastTasks){
+    if(a==='pause'&&(t.status==='downloading'||t.status==='probing'))await fetch(`/api/task/${t.id}/pause`,{method:'POST'})
+    if(a==='resume'&&t.status==='paused')await fetch(`/api/task/${t.id}/resume`,{method:'POST'})
+  }
+  setTimeout(refresh,400)
+}
+async function saveSettings(){
+  await fetch('/api/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({dir:$('dir').value,segments:+$('segs').value})})
+  $('saved').textContent='已保存 ✓';setTimeout(()=>$('saved').textContent='',2000)
+}
+refresh();setInterval(refresh,600)
+</script></body></html>

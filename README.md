@@ -1,0 +1,69 @@
+# DLS 下载器界面（dls-ui）
+
+给 [DLS 下载引擎](https://github.com/Jestions-dev/dsh-download-server) 补的一个面向普通用户的操作界面。
+
+DLS 本身是 DeepSeek Harness 的持久下载队列插件，自研分段引擎、断点续传都很扎实，
+但官方目前没有面向人的界面（作者说下一版才做）。我们「开源真探」真测完之后，
+顺手给它写了这个界面，源码直接公开，谁都能用、都能改。
+
+## 功能
+
+- 粘贴链接添加下载（支持一行一个、批量添加）
+- 多段并行下载，分段数可选（1 / 4 / 8 / 16 / 32）
+- 任务列表：文件名、大小、进度条、每段进度、速度、剩余时间、状态
+- 暂停 / 继续 / 取消 / 移除，全部暂停、全部继续
+- 断点续传：暂停或进程重启都不丢进度，继续时只补缺口
+- 概览数字卡 + 实时速度曲线，状态筛选（全部 / 下载中 / 已暂停 / 已完成），任务搜索
+- 设置下载目录与默认分段数
+- 电脑 / 手机双端响应式：桌面宽屏、手机窄屏卡片堆叠大按钮
+- 操作习惯参考了 ariaNg 等成熟下载器 Web 界面（只学布局交互，未使用其代码）
+
+## 截图
+
+桌面端：
+
+![桌面端](docs/desktop.png)
+
+手机端：
+
+![手机端](docs/mobile.png)
+
+## 安装与启动
+
+需要 Node.js 18+。界面本身零第三方依赖，下载能力来自 DLS 引擎。
+
+```bash
+# 1. 克隆 DLS 引擎（与本项目放同一目录下）
+git clone https://github.com/Jestions-dev/dsh-download-server.git
+cd dsh-download-server && npm install && cd ..
+
+# 2. 启动界面
+cd dls-ui
+node server.mjs
+```
+
+浏览器打开 http://127.0.0.1:18923 即可使用。服务默认只绑本机 127.0.0.1，不对外暴露。
+
+可选环境变量：
+
+| 变量 | 说明 | 默认 |
+|---|---|---|
+| `PORT` | 监听端口 | `18923` |
+| `DLS_ENGINE` | DLS 引擎 `lib/engine/index.js` 的路径 | `../dsh-download-server/lib/engine/index.js` |
+
+如果你的网络需要走代理，设置 `HTTPS_PROXY` 后会自动启用（本地地址直连）。
+
+## 与 DLS 的关系
+
+- 本项目只是界面层，不包含、不修改 DLS 引擎代码；下载、续传、校验全部由 DLS 引擎完成。
+- 暂停 = 中断引擎任务，已下载分段保存在 `parts/` 目录；继续 = 同一任务重新运行，引擎按磁盘上的分段长度恢复，只补缺口。
+- 任务与设置保存在本地 `tasks.json`，下载文件默认存 `downloads/`。
+
+## 致谢
+
+- DLS 作者 [Jestions-dev](https://github.com/Jestions-dev) 与 dsh-download-server 项目：引擎是真的，续传是真的。
+- ariaNg 等成熟下载器 Web 界面：操作习惯与布局思路的参考。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
